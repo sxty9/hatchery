@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use lakearch_core::{ContentId, Datum, GrantedScopes, Kernel as _, KernelError, SnapshotToken};
+use lakearch_core::{ContentId, Datum, Kernel as _, KernelError, SnapshotToken};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::roles::classify;
-use crate::state::{append_tracked, decode_visible, AppError, AppState, Kernel, Session};
+use crate::state::{
+    append_tracked, authorize_view, decode_visible, visible_datum_json, AppError, AppState, Kernel,
+    Session,
+};
 use crate::util::{cid_hex, parse_cid};
 use crate::viz_model::{Edge, GraphSnapshot, Node};
 use crate::vocab;
@@ -83,10 +86,7 @@ pub fn build_graph(
     areas: Vec<ContentId>,
 ) -> Result<GraphSnapshot, KernelError> {
     let snap: SnapshotToken = kernel.pin_snapshot()?;
-    let cap = match subject {
-        Some(s) => kernel.authorize_subject(s, snap)?,
-        None => kernel.authorize(GrantedScopes::from_scope_ids(areas), snap)?,
-    };
+    let cap = authorize_view(kernel, subject, areas, snap)?;
 
     let ids = kernel.content_set()?;
     let mut map: HashMap<ContentId, Datum> = HashMap::new();
@@ -161,19 +161,8 @@ pub async fn node(
     let out = session
         .read(move |kernel| {
             let snap = kernel.pin_snapshot()?;
-            let cap = match subject {
-                Some(s) => kernel.authorize_subject(s, snap)?,
-                None => kernel.authorize(GrantedScopes::from_scope_ids(areas), snap)?,
-            };
-            match decode_visible(kernel, cid, &cap, snap)? {
-                None => Ok(json!({ "exists": false })),
-                Some(d) => Ok(json!({
-                    "exists": true,
-                    "kind": if d.is_leaf() { "leaf" } else { "node" },
-                    "payload": d.payload().map(|p| String::from_utf8_lossy(p).to_string()),
-                    "owns": d.owns().map(|o| o.iter().map(|c| cid_hex(*c)).collect::<Vec<_>>()).unwrap_or_default(),
-                })),
-            }
+            let cap = authorize_view(kernel, subject, areas, snap)?;
+            Ok(visible_datum_json(decode_visible(kernel, cid, &cap, snap)?))
         })
         .await?;
     Ok(Json(out))

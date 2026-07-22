@@ -16,11 +16,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use lakearch_core::{
-    gate, Capability, ContentId, Datum, Kernel as _, KernelError, LakearchKernel, RedbEdgeIndex,
-    SnapshotToken,
+    gate, Capability, ContentId, Datum, GrantedScopes, Kernel as _, KernelError, LakearchKernel,
+    RedbEdgeIndex, SnapshotToken,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
+
+use crate::util::cid_hex;
 
 /// The concrete in-process kernel (default redb engine), exactly as `lakearchd`
 /// uses it.
@@ -248,6 +250,22 @@ impl AppState {
     }
 }
 
+/// Derive the read capability for a view (§11): a subject's gate when one is
+/// active (VANISH for anything it may not read), else the admin projection over
+/// the given areas. Every read — the graph, a single datum, AI orientation —
+/// authorizes through this one path; there is no parallel authorize.
+pub fn authorize_view(
+    kernel: &Kernel,
+    subject: Option<ContentId>,
+    areas: Vec<ContentId>,
+    snap: SnapshotToken,
+) -> Result<Capability, KernelError> {
+    match subject {
+        Some(s) => kernel.authorize_subject(s, snap),
+        None => kernel.authorize(GrantedScopes::from_scope_ids(areas), snap),
+    }
+}
+
 /// Decode a single datum *through the gate* (§11): `None` on VANISH or absence
 /// (indistinguishable, §11.3), otherwise the strict-decoded `Datum`.
 pub fn decode_visible(
@@ -262,6 +280,21 @@ pub fn decode_visible(
             Some(visible) => Ok(Some(lakearch_core::strict_decode(visible.canonical_bytes())?)),
             None => Ok(None),
         },
+    }
+}
+
+/// Render a gate-decoded datum as the canonical `{exists, kind, payload, owns}`
+/// JSON. The single projection shared by the REST single-datum read and the AI
+/// `get` tool, so both speak exactly one shape rather than diverging siblings.
+pub fn visible_datum_json(decoded: Option<Datum>) -> Value {
+    match decoded {
+        None => json!({ "exists": false }),
+        Some(d) => json!({
+            "exists": true,
+            "kind": if d.is_leaf() { "leaf" } else { "node" },
+            "payload": d.payload().map(|p| String::from_utf8_lossy(p).to_string()),
+            "owns": d.owns().map(|o| o.iter().map(|c| cid_hex(*c)).collect::<Vec<_>>()).unwrap_or_default(),
+        }),
     }
 }
 
