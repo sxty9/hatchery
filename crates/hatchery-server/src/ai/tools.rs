@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use std::sync::Arc;
 
-use crate::state::{decode_visible, Kernel, Session};
+use crate::state::{append_tracked, decode_visible, Kernel, Session};
 use crate::util::{cid_hex, parse_cid};
 use crate::vocab;
 
@@ -166,11 +166,9 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let text = req_str(input, "text")?;
             let r = session
                 .read(move |k| {
-                    let d = Datum::leaf(text.into_bytes());
-                    let id = ContentId::of_datum(&d);
-                    let existed = k.content_set()?.binary_search(&id).is_ok();
-                    k.append(&d)?;
-                    Ok(json!({ "id": cid_hex(id), "deduped": existed }))
+                    // Reuse the one append access (§5.3 dedup detection lives there).
+                    let (id, deduped) = append_tracked(k, &Datum::leaf(text.into_bytes()))?;
+                    Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
                 })
                 .await?;
             changed(session);
@@ -182,10 +180,8 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let r = session
                 .read(move |k| {
                     let d = Datum::node(owns).ok_or(lakearch_core::KernelError::Inconsistent)?;
-                    let id = ContentId::of_datum(&d);
-                    let existed = k.content_set()?.binary_search(&id).is_ok();
-                    k.append(&d)?;
-                    Ok(json!({ "id": cid_hex(id), "deduped": existed }))
+                    let (id, deduped) = append_tracked(k, &d)?;
+                    Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
                 })
                 .await?;
             changed(session);
