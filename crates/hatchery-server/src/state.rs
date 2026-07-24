@@ -265,8 +265,25 @@ pub fn decode_visible(
     }
 }
 
-/// Append a datum and report whether it deduplicated (§5.3) — determined from the
-/// pinned snapshot's active set (race-free, unlike reading the global counter).
+/// Append a datum, also reporting whether it **deduplicated** (§5.3): the content
+/// was already present, so the append collapsed onto the existing id instead of
+/// writing anything new. This is the single append access every write path funnels
+/// through — the REST handlers and the AI tools both reuse it, so there is exactly
+/// one place, with one behavior (no parallel data path to the same entity).
+///
+/// Atomicity, stated honestly (§7.1/§13): `append` is the one atomic mutation and
+/// the pool is the sole authority on new-vs-dedup — deciding it is a §1.3
+/// content-equality match lakearch performs *inside* the write (surfaced in
+/// aggregate as `dedup_hit_count`, and per-ingest by `federate`'s counts). This
+/// §1.5 layer can only *observe* that decision from outside: it matches the content
+/// id against the active set immediately before appending. The observation and the
+/// append are two separate accesses, so a second in-process writer of the *same*
+/// new datum could interleave between them and make both report "new". Only the
+/// transient `node_added`-vs-`dedup` signal is affected; the graph refresh that
+/// follows re-projects the committed bestand and is always correct. A strictly
+/// atomic flag has to come from the pool returning it as part of `append` (a small,
+/// domain-free kernel addition mirroring `federate`), never from re-deriving
+/// pool-owned state up here — see the delivery report.
 pub fn append_tracked(kernel: &Kernel, datum: &Datum) -> Result<(ContentId, bool), KernelError> {
     let id = ContentId::of_datum(datum);
     let existed = kernel.content_set()?.binary_search(&id).is_ok();
