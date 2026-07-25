@@ -34,6 +34,20 @@ pub struct AiConfig {
     pub max_continuations: usize,
 }
 
+/// The per-session **view** (§11 projection parameters): the active read subject
+/// plus the admin area grants. These are one logical datum — every read derives a
+/// capability from *both*, and a view reset clears *both* — so they live behind a
+/// single lock and are read/written as one atomic access, never through two
+/// parallel locks that could tear (Atomare Zugriffe: one access point per entity,
+/// no observable intermediate state).
+#[derive(Default)]
+struct View {
+    /// Active read subject (§11): None ⇒ admin; Some ⇒ derived scopes (VANISH).
+    subject: Option<ContentId>,
+    /// Areas (§11) created in this session — granted to the admin projection.
+    areas: HashSet<ContentId>,
+}
+
 /// One session = one isolated lakearch bestand (§2.3) + its own view state.
 pub struct Session {
     pub sid: String,
@@ -41,10 +55,9 @@ pub struct Session {
     pub kernel: Arc<Kernel>,
     /// On-disk instance dir (removed when the session is dropped/reset).
     pub dir: PathBuf,
-    /// Areas (§11) created in this session — granted to the admin projection.
-    known_areas: Mutex<HashSet<ContentId>>,
-    /// Active read subject (§11): None ⇒ admin; Some ⇒ derived scopes (VANISH).
-    active_subject: Mutex<Option<ContentId>>,
+    /// The §11 view (subject + admin area grants) behind ONE lock, so a handler
+    /// can never pair a subject from one instant with area grants from another.
+    view: Mutex<View>,
     /// Shared event bus; this session tags its events with its `sid`.
     tx: broadcast::Sender<serde_json::Value>,
 }
@@ -62,32 +75,37 @@ impl Session {
         self.title.lock().map(|t| t.clone()).unwrap_or_default()
     }
     pub fn register_area(&self, area: ContentId) {
-        if let Ok(mut g) = self.known_areas.lock() {
-            g.insert(area);
+        if let Ok(mut g) = self.view.lock() {
+            g.areas.insert(area);
         }
     }
+    /// The admin area grants alone (the AI tools authorize with just these).
     pub fn known_areas_vec(&self) -> Vec<ContentId> {
-        self.known_areas
+        self.view
             .lock()
-            .map(|g| g.iter().copied().collect())
+            .map(|g| g.areas.iter().copied().collect())
             .unwrap_or_default()
     }
-    pub fn snapshot_subject(&self) -> Option<ContentId> {
-        self.active_subject.lock().ok().and_then(|g| *g)
+    /// The full view — subject *and* area grants — read in ONE atomic access, so
+    /// the capability a handler derives can never combine a subject from one instant
+    /// with area grants from another (no observable intermediate state).
+    pub fn view_params(&self) -> (Option<ContentId>, Vec<ContentId>) {
+        self.view
+            .lock()
+            .map(|g| (g.subject, g.areas.iter().copied().collect()))
+            .unwrap_or((None, Vec::new()))
     }
     pub fn set_subject(&self, s: Option<ContentId>) {
-        if let Ok(mut g) = self.active_subject.lock() {
-            *g = s;
+        if let Ok(mut g) = self.view.lock() {
+            g.subject = s;
         }
     }
-    /// Reset the *view* (subject + admin area grants) — NOT the data (that is a
-    /// session reset, which swaps in a fresh instance).
+    /// Reset the *view* (subject + admin area grants) in ONE atomic access — NOT
+    /// the data (that is a session reset, which swaps in a fresh instance).
     pub fn clear_view(&self) {
-        if let Ok(mut g) = self.active_subject.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.known_areas.lock() {
-            g.clear();
+        if let Ok(mut g) = self.view.lock() {
+            g.subject = None;
+            g.areas.clear();
         }
     }
 
@@ -134,8 +152,7 @@ impl SessionManager {
             title: Mutex::new(title),
             kernel,
             dir,
-            known_areas: Mutex::new(HashSet::new()),
-            active_subject: Mutex::new(None),
+            view: Mutex::new(View::default()),
             tx: self.tx.clone(),
         }))
     }

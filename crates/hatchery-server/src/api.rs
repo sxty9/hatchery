@@ -139,8 +139,8 @@ pub async fn graph(
     Query(q): Query<SessionQ>,
 ) -> Result<Json<GraphSnapshot>, AppError> {
     let session = state.session(q.s.as_deref())?;
-    let subject = session.snapshot_subject();
-    let areas = session.known_areas_vec();
+    // One atomic read of the view (subject + area grants) — never torn.
+    let (subject, areas) = session.view_params();
     let snap = session.read(move |k| build_graph(k, subject, areas)).await?;
     Ok(Json(snap))
 }
@@ -156,8 +156,8 @@ pub async fn node(
 ) -> Result<Json<Value>, AppError> {
     let session = state.session(q.s.as_deref())?;
     let cid = parse_cid(&id)?;
-    let subject = session.snapshot_subject();
-    let areas = session.known_areas_vec();
+    // One atomic read of the view (subject + area grants) — never torn.
+    let (subject, areas) = session.view_params();
     let out = session
         .read(move |kernel| {
             let snap = kernel.pin_snapshot()?;
