@@ -167,7 +167,11 @@ impl Config {
         let mut data_dir = "./hatchery-data".to_string();
         let mut addr = "127.0.0.1:8799".to_string();
         let mut frontend_dir = "frontend/dist".to_string();
-        let mut semantics_dir = "/home/nanu/lakearch/semantics".to_string();
+        // Instance-neutral default: the sibling lakearch checkout (the layout the
+        // README documents). Every real deployment passes --semantics-dir
+        // explicitly (see .sxgate/preview.conf), so this default only serves a local
+        // dev checkout and never encodes a host- or user-specific absolute path.
+        let mut semantics_dir = "../lakearch/semantics".to_string();
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
