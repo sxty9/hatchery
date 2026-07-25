@@ -4,14 +4,16 @@
 //! verb or a frozen `Datum::*` constructor; lakearch never computes or decides.
 
 use lakearch_core::{
-    CancelFlag, ContentId, Datum, Direction, GrantedScopes, IdentityStrength, Kernel as _,
-    TraversalParams,
+    CancelFlag, ContentId, Datum, Direction, IdentityStrength, Kernel as _, TraversalParams,
 };
 use serde_json::{json, Value};
 
 use std::sync::Arc;
 
-use crate::state::{append_tracked, decode_visible, Kernel, Session};
+use crate::api::emit_append;
+use crate::state::{
+    append_tracked, authorize_view, decode_visible, visible_datum_json, Kernel, Session,
+};
 use crate::util::{cid_hex, parse_cid};
 use crate::vocab;
 
@@ -73,16 +75,8 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             Ok(session
                 .read(move |k| {
                     let snap = k.pin_snapshot()?;
-                    let cap = k.authorize(GrantedScopes::from_scope_ids(areas), snap)?;
-                    Ok(match decode_visible(k, id, &cap, snap)? {
-                        None => json!({ "exists": false }),
-                        Some(d) => json!({
-                            "exists": true,
-                            "kind": if d.is_leaf() { "leaf" } else { "node" },
-                            "payload": d.payload().map(|p| String::from_utf8_lossy(p).to_string()),
-                            "owns": d.owns().map(|o| o.iter().map(|c| cid_hex(*c)).collect::<Vec<_>>()).unwrap_or_default(),
-                        }),
-                    })
+                    let cap = authorize_view(k, None, areas, snap)?;
+                    Ok(visible_datum_json(decode_visible(k, id, &cap, snap)?))
                 })
                 .await?)
         }
@@ -99,7 +93,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             Ok(session
                 .read(move |k| {
                     let snap = k.pin_snapshot()?;
-                    let cap = k.authorize(GrantedScopes::from_scope_ids(areas), snap)?;
+                    let cap = authorize_view(k, None, areas, snap)?;
                     let params = TraversalParams::new(start, dir, max_depth, max_nodes, None);
                     let stream = k.traverse_with(params, &cap, snap, &CancelFlag::new())?;
                     let mut steps = Vec::new();
@@ -131,7 +125,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             Ok(session
                 .read(move |k| {
                     let snap = k.pin_snapshot()?;
-                    let cap = k.authorize(GrantedScopes::from_scope_ids(areas), snap)?;
+                    let cap = authorize_view(k, None, areas, snap)?;
                     Ok(json!({ "points_to": k.context_points_to_visible(ctx, target, &cap, snap)? }))
                 })
                 .await?)
@@ -143,7 +137,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             Ok(session
                 .read(move |k| {
                     let snap = k.pin_snapshot()?;
-                    let cap = k.authorize(GrantedScopes::from_scope_ids(areas), snap)?;
+                    let cap = authorize_view(k, None, areas, snap)?;
                     Ok(json!({ "member": k.is_member_of_set_visible(elem, set_ctx, &cap, snap)? }))
                 })
                 .await?)
@@ -154,7 +148,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             Ok(session
                 .read(move |k| {
                     let snap = k.pin_snapshot()?;
-                    let cap = k.authorize(GrantedScopes::from_scope_ids(areas), snap)?;
+                    let cap = authorize_view(k, None, areas, snap)?;
                     let deps = k.dependents_visible(id, &cap, snap)?;
                     Ok(json!({ "dependents": deps.iter().map(|c| cid_hex(*c)).collect::<Vec<_>>() }))
                 })
@@ -164,28 +158,23 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
         // ---------------- write / append (§7.1) ----------------
         "append_leaf" => {
             let text = req_str(input, "text")?;
-            let r = session
-                .read(move |k| {
-                    // Reuse the one append access (§5.3 dedup detection lives there).
-                    let (id, deduped) = append_tracked(k, &Datum::leaf(text.into_bytes()))?;
-                    Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
-                })
+            let (id, deduped) = session
+                .read(move |k| append_tracked(k, &Datum::leaf(text.into_bytes())))
                 .await?;
-            changed(session);
-            Ok(r)
+            emit_append(session, id, deduped);
+            Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
         }
         "append_node" => {
             let owns = list_cids(input, "owns")?;
             anyhow::ensure!(!owns.is_empty(), "a node must own at least one context (§K2.1)");
-            let r = session
+            let (id, deduped) = session
                 .read(move |k| {
                     let d = Datum::node(owns).ok_or(lakearch_core::KernelError::Inconsistent)?;
-                    let (id, deduped) = append_tracked(k, &d)?;
-                    Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
+                    append_tracked(k, &d)
                 })
                 .await?;
-            changed(session);
-            Ok(r)
+            emit_append(session, id, deduped);
+            Ok(json!({ "id": cid_hex(id), "deduped": deduped }))
         }
         "relate" => {
             // Build a context {relation, target}; return its id for the owner to own.
