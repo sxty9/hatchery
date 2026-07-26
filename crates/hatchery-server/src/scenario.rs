@@ -311,26 +311,35 @@ fn scn_atomicity(k: &Kernel) -> ScnOut {
     let c2 = Datum::leaf(b"atom-c2".to_vec());
     let c1_id = ContentId::of_datum(&c1);
     let c2_id = ContentId::of_datum(&c2);
+    // Every phase below is asserted over BOTH constituents together: the axiom under
+    // test is that the pair is never *observed split* — one visible without the other
+    // is exactly the "beobachtbarer Zwischenzustand" atomic access forbids.
+    //
     // Did an earlier run already activate these constituents? The active-marker is
     // append-only (§13.1), so once committed they stay visible forever — there is no
-    // salt to make them fresh. Detect that so the "before" phase is asserted honestly.
+    // salt to make them fresh. A prior marker reveals BOTH at once, so "already
+    // active" means both present; assert it that way so the "before" phase is honest.
     let snap0 = k.pin_snapshot()?;
     let cap0 = k.authorize(empty_scopes(), snap0)?;
-    let pre_active = k.get_by_content_id(c1_id, &cap0, snap0)?.is_some();
+    let pre_active = k.get_by_content_id(c1_id, &cap0, snap0)?.is_some()
+        && k.get_by_content_id(c2_id, &cap0, snap0)?.is_some();
     let handle = k.stage_restructuring(&[c1, c2])?;
-    // Before the marker: constituents are inactive (§13.2) — VANISH from reads.
+    // Before the marker: BOTH constituents are inactive (§13.2) — they VANISH from
+    // reads together, so there is no instant where one is visible without the other.
     let snap = k.pin_snapshot()?;
     let cap = k.authorize(empty_scopes(), snap)?;
-    let before_hidden = k.get_by_content_id(c1_id, &cap, snap)?.is_none();
+    let before_hidden = k.get_by_content_id(c1_id, &cap, snap)?.is_none()
+        && k.get_by_content_id(c2_id, &cap, snap)?.is_none();
     let marker = Datum::active_marker_for([c1_id, c2_id]);
     let _mid = k.commit_restructuring(handle, &marker)?;
-    // After the marker: both visible together (§13.1).
+    // After the marker: both visible together (§13.1) — the single commit is the
+    // atomic linearization point that reveals the pair without a torn middle state.
     let snap2 = k.pin_snapshot()?;
     let cap2 = k.authorize(empty_scopes(), snap2)?;
     let after_visible = k.get_by_content_id(c1_id, &cap2, snap2)?.is_some()
         && k.get_by_content_id(c2_id, &cap2, snap2)?.is_some();
-    // Fresh bestand: hidden before, visible after. Re-run: already active from a
-    // prior commit (§13.1 is idempotent) — still the correct end state.
+    // Fresh bestand: both hidden before, both visible after. Re-run: already active
+    // from a prior commit (§13.1 is idempotent) — still the correct joint end state.
     let passed = after_visible && (before_hidden || pre_active);
     let detail = if pre_active {
         "Konstituenten sind bereits aus einem früheren Lauf aktiv (§13.1, append-only); für die volle VANISH→sichtbar-Demo die Session zurücksetzen (↻)."

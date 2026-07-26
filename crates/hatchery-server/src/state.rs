@@ -205,8 +205,13 @@ impl SessionManager {
         }
     }
 
-    /// Swap in a fresh empty instance under the same sid (data wiped). The old
-    /// instance's dir is removed once in-flight requests release it.
+    /// Swap in a fresh empty instance under the same sid (data wiped). The atomic
+    /// swap under the write lock is the linearization point; the fresh instance is
+    /// built outside the lock (disk I/O) to keep the critical section short. If the
+    /// session was removed between reading its title and the swap, the freshly built
+    /// instance is discarded *and its on-disk dir scheduled for removal* — never
+    /// leaked. Exactly one path drops an instance's dir (`schedule_rm`), whether it
+    /// is the superseded old instance or an unplaceable fresh one.
     pub fn reset(&self, sid: &str) -> Result<Option<Arc<Session>>, KernelError> {
         let title = {
             let v = self.sessions.read().map_err(|_| KernelError::Poisoned)?;
@@ -217,12 +222,18 @@ impl SessionManager {
         };
         let fresh = self.make_instance(sid, title)?;
         let mut v = self.sessions.write().map_err(|_| KernelError::Poisoned)?;
-        if let Some(pos) = v.iter().position(|s| s.sid == sid) {
-            let old = std::mem::replace(&mut v[pos], Arc::clone(&fresh));
-            schedule_rm(old.dir.clone());
-            Ok(Some(fresh))
-        } else {
-            Ok(None)
+        match v.iter().position(|s| s.sid == sid) {
+            Some(pos) => {
+                let old = std::mem::replace(&mut v[pos], Arc::clone(&fresh));
+                schedule_rm(old.dir.clone());
+                Ok(Some(fresh))
+            }
+            None => {
+                // Session removed concurrently (remove/reset raced this one); drop the
+                // just-created instance's dir instead of leaking it on disk.
+                schedule_rm(fresh.dir.clone());
+                Ok(None)
+            }
         }
     }
 }
