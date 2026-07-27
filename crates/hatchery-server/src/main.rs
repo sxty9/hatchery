@@ -6,6 +6,7 @@
 
 mod ai;
 mod api;
+mod compose;
 mod live;
 mod roles;
 mod scenario;
