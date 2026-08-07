@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::api::emit_append;
+use crate::compose;
 use crate::state::{
     append_tracked, authorize_view, decode_visible, visible_datum_json, Kernel, Session,
 };
 use crate::util::{cid_hex, parse_cid};
-use crate::vocab;
 
 // --- input parsing helpers -------------------------------------------------
 
@@ -197,11 +197,8 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let type_name = req_str(input, "type_name")?;
             let r = session
                 .read(move |k| {
-                    let m = k.append(&vocab::hatchery_type_marker())?;
-                    let t = k.append(&Datum::leaf(type_name.into_bytes()))?;
-                    let ctx = Datum::node([m, t]).ok_or(lakearch_core::KernelError::Inconsistent)?;
-                    let ctx_id = k.append(&ctx)?;
-                    Ok(json!({ "type_id": cid_hex(t), "context_id": cid_hex(ctx_id) }))
+                    let (type_id, ctx_id) = compose::type_context(k, type_name.as_bytes())?;
+                    Ok(json!({ "type_id": cid_hex(type_id), "context_id": cid_hex(ctx_id) }))
                 })
                 .await?;
             changed(session);
@@ -212,12 +209,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let new_owns = list_cids(input, "new_owns")?;
             let r = session
                 .read(move |k| {
-                    k.append(&Datum::supersession_marker())?;
-                    let sup_id = k.append(&Datum::supersedes(older))?;
-                    let mut owns = new_owns;
-                    owns.push(sup_id);
-                    let newer = Datum::node(owns).ok_or(lakearch_core::KernelError::Inconsistent)?;
-                    let newer_id = k.append(&newer)?;
+                    let (newer_id, sup_id) = compose::supersede(k, older, new_owns)?;
                     Ok(json!({ "newer_id": cid_hex(newer_id), "supersedes_context": cid_hex(sup_id) }))
                 })
                 .await?;
@@ -263,8 +255,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let payload = list_cids(input, "payload")?;
             let r = session
                 .read(move |k| {
-                    k.append(&Datum::anchor_marker())?;
-                    let id = k.append(&Datum::anchor(payload))?;
+                    let id = compose::anchor(k, payload)?;
                     Ok(json!({ "anchor_id": cid_hex(id) }))
                 })
                 .await?;
@@ -277,11 +268,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let grade = req_str(input, "grade").unwrap_or_else(|_| "1.0".to_string());
             let r = session
                 .read(move |k| {
-                    k.append(&Datum::membership_grade_marker())?;
-                    k.append(&Datum::membership_marker())?;
-                    let grade_value = k.append(&Datum::leaf(grade.into_bytes()))?;
-                    k.append(&Datum::membership_grade(grade_value))?;
-                    let mem = k.append(&Datum::membership(anchor, grade_value))?;
+                    let mem = compose::membership_context(k, anchor, grade.as_bytes())?;
                     Ok(json!({ "membership_context": cid_hex(mem) }))
                 })
                 .await?;
@@ -294,13 +281,7 @@ pub async fn dispatch(session: &Arc<Session>, name: &str, input: &Value) -> anyh
             let replaces = opt_str(input, "replaces").and_then(|s| parse_cid(&s).ok());
             let r = session
                 .read(move |k| {
-                    k.append(&Datum::origin_marker())?;
-                    for inp in &inputs {
-                        k.append(&Datum::origin(*inp))?;
-                    }
-                    let result = Datum::computed_result(payload, inputs)
-                        .ok_or(lakearch_core::KernelError::Inconsistent)?;
-                    let (rid, link) = k.materialize(&result, replaces)?;
+                    let (rid, link) = compose::materialize(k, payload, inputs, replaces)?;
                     Ok(json!({ "result_id": cid_hex(rid), "link": link.map(cid_hex) }))
                 })
                 .await?;

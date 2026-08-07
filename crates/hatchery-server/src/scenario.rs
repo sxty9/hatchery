@@ -19,9 +19,9 @@ use lakearch_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::compose;
 use crate::state::{AppError, AppState, Kernel, Session};
 use crate::util::cid_hex;
-use crate::vocab;
 
 fn empty_scopes() -> GrantedScopes {
     GrantedScopes::from_scope_ids(Vec::<ContentId>::new())
@@ -117,10 +117,8 @@ fn scn_dedup(k: &Kernel) -> ScnOut {
 
 fn scn_type(k: &Kernel, name: Option<&str>) -> ScnOut {
     let person = name.unwrap_or("Alice");
-    let tm = k.append(&vocab::hatchery_type_marker())?;
-    let tname = k.append(&Datum::leaf(b"Person".to_vec()))?;
-    let tctx = Datum::node([tm, tname]).ok_or(KernelError::Inconsistent)?;
-    let tctx_id = k.append(&tctx)?;
+    // §4 type context (shared recipe): {type-marker, "Person"-leaf}.
+    let (tname, tctx_id) = compose::type_context(k, b"Person")?;
     let content = k.append(&Datum::leaf(person.as_bytes().to_vec()))?;
     let entity = Datum::node([content, tctx_id]).ok_or(KernelError::Inconsistent)?;
     let entity_id = k.append(&entity)?;
@@ -165,8 +163,8 @@ fn scn_traversal(k: &Kernel) -> ScnOut {
 }
 
 fn scn_supersession(k: &Kernel) -> ScnOut {
-    k.append(&Datum::supersession_marker())?;
     // Version 1 is always the bare content leaf; ensure it is present (idempotent).
+    // The supersession marker itself is appended by the shared `compose::supersede`.
     let v1 = k.append(&Datum::leaf(b"doc-v1".to_vec()))?;
 
     // Walk the existing revision chain to find the latest version present, then
@@ -191,12 +189,11 @@ fn scn_supersession(k: &Kernel) -> ScnOut {
         }
     }
 
-    // Append version `latest_n + 1`, superseding the current latest.
+    // Append version `latest_n + 1`, superseding the current latest (shared recipe:
+    // supersession marker + supersedes(latest) context + the new node over both).
     let new_n = latest_n + 1;
     let content = k.append(&Datum::leaf(format!("doc-v{new_n}").into_bytes()))?;
-    let sup = k.append(&Datum::supersedes(latest_id))?;
-    let new_doc = Datum::node([content, sup]).ok_or(KernelError::Inconsistent)?;
-    let new_id = k.append(&new_doc)?;
+    let (new_id, _sup) = compose::supersede(k, latest_id, vec![content])?;
 
     let snap = k.pin_snapshot()?;
     let cap = k.authorize(empty_scopes(), snap)?;
@@ -248,12 +245,10 @@ fn scn_gate(k: &Kernel) -> ScnOut {
 fn scn_provenance(k: &Kernel) -> ScnOut {
     let i1 = k.append(&Datum::leaf(b"input-1".to_vec()))?;
     let i2 = k.append(&Datum::leaf(b"input-2".to_vec()))?;
-    k.append(&Datum::origin_marker())?;
-    k.append(&Datum::origin(i1))?;
-    k.append(&Datum::origin(i2))?;
     let payload = k.append(&Datum::leaf(b"result".to_vec()))?;
-    let result = Datum::computed_result([payload], [i1, i2]).ok_or(KernelError::Inconsistent)?;
-    let (rid, _link) = k.materialize(&result, None)?;
+    // §10.2 provenance (shared recipe): origin marker + one origin(input) each +
+    // the computed result bound to its inputs.
+    let (rid, _link) = compose::materialize(k, vec![payload], vec![i1, i2], None)?;
     let snap = k.pin_snapshot()?;
     let cap = k.authorize(empty_scopes(), snap)?;
     let deps = k.dependents_visible(i1, &cap, snap)?;
@@ -269,11 +264,9 @@ fn scn_provenance(k: &Kernel) -> ScnOut {
 }
 
 fn scn_anchor(k: &Kernel) -> ScnOut {
-    k.append(&Datum::anchor_marker())?;
+    // §9.1 anchor (shared recipe): anchor marker + the anchor over its name leaf.
     let name = k.append(&Datum::leaf(b"Person-class".to_vec()))?;
-    let anchor_id = k.append(&Datum::anchor([name]))?;
-    k.append(&Datum::membership_grade_marker())?;
-    k.append(&Datum::membership_marker())?;
+    let anchor_id = compose::anchor(k, vec![name])?;
 
     // How many representatives already resolve to this anchor? Each run adds the
     // next one with a slightly different confidence grade — the §9 picture of many
@@ -285,9 +278,9 @@ fn scn_anchor(k: &Kernel) -> ScnOut {
 
     // Confidence walks in small 0.01 steps within (0,1); the kernel never reads it.
     let grade_str = format!("0.{}", 80 + (n - 1) % 20);
-    let grade = k.append(&Datum::leaf(grade_str.as_bytes().to_vec()))?;
-    k.append(&Datum::membership_grade(grade))?;
-    let mem = k.append(&Datum::membership(anchor_id, grade))?;
+    // §9.1/§9.3 graded membership (shared recipe): grade markers + grade leaf + the
+    // membership pointing at the anchor.
+    let mem = compose::membership_context(k, anchor_id, grade_str.as_bytes())?;
     let rep_c = k.append(&Datum::leaf(format!("rep-Alice-{n}").into_bytes()))?;
     let rep = Datum::node([rep_c, mem]).ok_or(KernelError::Inconsistent)?;
     let rep_id = k.append(&rep)?;
@@ -311,26 +304,35 @@ fn scn_atomicity(k: &Kernel) -> ScnOut {
     let c2 = Datum::leaf(b"atom-c2".to_vec());
     let c1_id = ContentId::of_datum(&c1);
     let c2_id = ContentId::of_datum(&c2);
+    // Every phase below is asserted over BOTH constituents together: the axiom under
+    // test is that the pair is never *observed split* — one visible without the other
+    // is exactly the "beobachtbarer Zwischenzustand" atomic access forbids.
+    //
     // Did an earlier run already activate these constituents? The active-marker is
     // append-only (§13.1), so once committed they stay visible forever — there is no
-    // salt to make them fresh. Detect that so the "before" phase is asserted honestly.
+    // salt to make them fresh. A prior marker reveals BOTH at once, so "already
+    // active" means both present; assert it that way so the "before" phase is honest.
     let snap0 = k.pin_snapshot()?;
     let cap0 = k.authorize(empty_scopes(), snap0)?;
-    let pre_active = k.get_by_content_id(c1_id, &cap0, snap0)?.is_some();
+    let pre_active = k.get_by_content_id(c1_id, &cap0, snap0)?.is_some()
+        && k.get_by_content_id(c2_id, &cap0, snap0)?.is_some();
     let handle = k.stage_restructuring(&[c1, c2])?;
-    // Before the marker: constituents are inactive (§13.2) — VANISH from reads.
+    // Before the marker: BOTH constituents are inactive (§13.2) — they VANISH from
+    // reads together, so there is no instant where one is visible without the other.
     let snap = k.pin_snapshot()?;
     let cap = k.authorize(empty_scopes(), snap)?;
-    let before_hidden = k.get_by_content_id(c1_id, &cap, snap)?.is_none();
+    let before_hidden = k.get_by_content_id(c1_id, &cap, snap)?.is_none()
+        && k.get_by_content_id(c2_id, &cap, snap)?.is_none();
     let marker = Datum::active_marker_for([c1_id, c2_id]);
     let _mid = k.commit_restructuring(handle, &marker)?;
-    // After the marker: both visible together (§13.1).
+    // After the marker: both visible together (§13.1) — the single commit is the
+    // atomic linearization point that reveals the pair without a torn middle state.
     let snap2 = k.pin_snapshot()?;
     let cap2 = k.authorize(empty_scopes(), snap2)?;
     let after_visible = k.get_by_content_id(c1_id, &cap2, snap2)?.is_some()
         && k.get_by_content_id(c2_id, &cap2, snap2)?.is_some();
-    // Fresh bestand: hidden before, visible after. Re-run: already active from a
-    // prior commit (§13.1 is idempotent) — still the correct end state.
+    // Fresh bestand: both hidden before, both visible after. Re-run: already active
+    // from a prior commit (§13.1 is idempotent) — still the correct joint end state.
     let passed = after_visible && (before_hidden || pre_active);
     let detail = if pre_active {
         "Konstituenten sind bereits aus einem früheren Lauf aktiv (§13.1, append-only); für die volle VANISH→sichtbar-Demo die Session zurücksetzen (↻)."
